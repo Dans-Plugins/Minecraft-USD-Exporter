@@ -435,6 +435,114 @@ def test_open_stage_reports_an_unreadable_layer_as_an_input_error(tmp_path):
     assert err.value.code == rsp.EXIT_INPUT and "no such stage" in str(err.value)
 
 
+def test_preview_error_defaults_to_the_render_failure_exit_status():
+    assert rsp.PreviewError("boom").code == rsp.EXIT_RENDER == 1
+    assert (rsp.EXIT_INPUT, rsp.EXIT_STRATA) == (2, 3)
+
+
+def test_daylight_times_split_the_window_the_sun_is_up_not_solar_noon():
+    day = 86400.0 * 10  # lon 0: local solar noon is 12:00 UTC
+    noon = day + 43200
+
+    def elevation(t):  # up (exactly at the threshold) from two hours before noon to one hour after
+        return 4.0 if noon - 7200 <= t <= noon + 3600 else -10.0
+
+    assert rsp.daylight_times(day, 0.0, elevation, 1) == [noon - 1800]
+    assert rsp.daylight_times(day, 0.0, elevation, 3) == [noon - 7200, noon - 1800, noon + 3600]
+    with pytest.raises(rsp.PreviewError) as err:
+        rsp.daylight_times(day, 0.0, elevation, 3, min_elevation=4.5)
+    assert err.value.code == rsp.EXIT_INPUT
+
+
+def test_camera_backs_off_for_a_portrait_frame_but_not_a_wide_one():
+    bounds = (0, 0, 0, 10, 4, 10)
+    _, target, square = rsp.camera_pose(bounds, 2.0, 135, 38, 40, 1.0)
+    wide = rsp.camera_pose(bounds, 2.0, 135, 38, 40, 16 / 9)[2]
+    portrait = rsp.camera_pose(bounds, 2.0, 135, 38, 40, 0.5)[2]
+    assert target.tolist() == [5.0, 2.0, 5.0]  # box centre in X/Z, the focus height in Y
+    assert wide == pytest.approx(square)  # the vertical field of view already limits a wide frame
+    half = math.radians(20)
+    assert portrait == pytest.approx(square * math.sin(half) / math.sin(math.atan(math.tan(half) * 0.5)))
+    assert square == pytest.approx(0.5 * math.sqrt(10**2 + 10**2 + 2**2) / math.sin(half) * 0.72)
+
+
+def test_backdrop_is_clamped_below_3_and_above_30_degrees():
+    low, high = (0.96, 0.74, 0.52), (0.62, 0.77, 0.92)
+    assert rsp.backdrop_for(-20) == pytest.approx(low) and rsp.backdrop_for(3) == pytest.approx(low)
+    assert rsp.backdrop_for(30) == pytest.approx(high) and rsp.backdrop_for(90) == pytest.approx(high)
+    assert rsp.backdrop_for(16.5) == pytest.approx((0.79, 0.755, 0.72))
+    assert all(isinstance(v, float) for v in rsp.backdrop_for(10))
+
+
+def test_coverage_ignores_alpha_and_rejects_frames_of_another_size():
+    rgba = rsp.flat_image((4, 4, 4), (1.0, 1.0, 1.0))
+    assert rgba[0, 0].tolist() == [255, 255, 255, 0]  # alpha is left at zero
+    rgb = rsp.flat_image((4, 4, 3), (1.0, 1.0, 1.0))
+    assert rsp.coverage(rgba, rgb) == 0.0
+    opaque = rgba.copy()
+    opaque[..., 3] = 255
+    assert rsp.coverage(opaque, rgba) == 0.0
+    with pytest.raises(ValueError, match="differ in size"):
+        rsp.coverage(rsp.flat_image((4, 5, 3), (1.0, 1.0, 1.0)), rgb)
+
+
+def test_parse_time_converts_an_explicit_offset_to_utc():
+    assert rsp.parse_time("2026-06-21T18:00:00+02:00") == 1782057600.0
+    assert rsp.parse_time("2026-06-21T09:00:00-07:00") == 1782057600.0
+
+
+def test_sha256_of_hashes_files_larger_than_one_read_block(tmp_path):
+    body = bytes(range(256)) * ((1 << 20) // 256) + b"tail!"
+    f = tmp_path / "big.bin"
+    f.write_bytes(body)
+    assert rsp.sha256_of(f) == hashlib.sha256(body).hexdigest()
+
+
+def test_verify_sha256_accepts_upper_case_and_can_keep_a_mismatching_file(tmp_path):
+    f = tmp_path / "lib.so"
+    f.write_bytes(b"strata")
+    digest = hashlib.sha256(b"strata").hexdigest()
+    rsp.verify_sha256(f, digest.upper())
+    with pytest.raises(rsp.PreviewError) as err:
+        rsp.verify_sha256(f, "0" * 64, delete_on_mismatch=False)
+    assert err.value.code == rsp.EXIT_STRATA and f.exists()
+    assert digest in str(err.value) and "lib.so" in str(err.value)
+
+
+def test_resolve_library_removes_the_partial_file_when_the_download_fails(tmp_path, monkeypatch):
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path))
+    monkeypatch.delenv("MCUSD_STRATA_LIB", raising=False)
+    lock = {"version": "9.9.9", "asset": "libstrata.so", "url": "https://example.invalid/libstrata.so",
+            "sha256": "0" * 64}
+
+    def download(url, dest):
+        Path(dest).write_bytes(b"half a libr")
+        raise OSError("connection reset")
+
+    with pytest.raises(rsp.PreviewError) as err:
+        rsp.resolve_library(None, lock, download=download)
+    assert err.value.code == rsp.EXIT_STRATA
+    assert "could not download https://example.invalid/libstrata.so" in str(err.value)
+    assert "connection reset" in str(err.value)
+    assert not list((tmp_path / "mcusd" / "strata" / "9.9.9").iterdir())
+
+
+def test_an_existing_explicit_library_is_used_without_a_hash_check(tmp_path, monkeypatch):
+    lock = {"version": "9.9.9", "asset": "libstrata.so", "url": "https://example.invalid/libstrata.so",
+            "sha256": "0" * 64}
+
+    def download(url, dest):
+        raise AssertionError("an explicit library must not be downloaded")
+
+    arg, env = tmp_path / "arg.so", tmp_path / "env.so"
+    arg.write_bytes(b"from the command line")
+    env.write_bytes(b"from the environment")
+    monkeypatch.setenv("MCUSD_STRATA_LIB", str(env))
+    assert rsp.resolve_library(str(arg), lock, download=download) == arg  # --strata wins over the variable
+    assert rsp.resolve_library(None, lock, download=download) == env
+    assert arg.exists() and env.exists()
+
+
 def test_args_default_to_a_fixed_960_by_540_frame_and_accept_a_sequence_for_an_upper_case_gif():
     args = rsp.parse_args(["w.usda", "o.png"])
     assert args.size == [960, 540] and (args.azimuth, args.elevation, args.fov) == (135.0, 38.0, 40.0)
