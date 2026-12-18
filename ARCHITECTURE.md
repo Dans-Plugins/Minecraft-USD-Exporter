@@ -6,7 +6,7 @@
 
 | Component | Module | Responsibility |
 |---|---|---|
-| CLI | `mcusd/cli.py` | Parses arguments, wires the pipeline, reports progress and a summary. |
+| CLI | `mcusd/cli.py` | Parses arguments, wires the pipeline, reports progress and a summary. `mcusd/__main__.py` makes `python -m mcusd` an alias for `mc-usd-export`. |
 | World locator | `mcusd/world/layout.py` | Given a world folder and a dimension, finds the region directory. Handles the pre-26.1 layout (`region/`, `DIM-1/region/`, `DIM1/region/`) and the 26.1+ layout (`dimensions/minecraft/<dimension>/region/`). |
 | Region reader | `mcusd/world/region.py` | Reads the 8 KiB `.mca` header, locates chunks, decompresses them (gzip, zlib, uncompressed, LZ4 when the optional `lz4` package is installed, and external `c.<x>.<z>.mcc` files for oversized chunks), and returns raw NBT. |
 | Chunk decoder | `mcusd/world/chunk.py` | Wraps `anvil-parser2`'s `anvil.Chunk` to turn a chunk's sections into dense `numpy` arrays of palette indices plus a per-chunk palette of block IDs (palettes decoded here; see [World reader](#world-reader)). |
@@ -17,6 +17,13 @@
 | Claims reader | `mcusd/overlays/claims_input.py` | Loads the claims input contract (below), including direct adapters for Medieval Factions' own files. |
 | Claims writer | `mcusd/usd/claims.py` | Writes the claims overlay layer. |
 | Stage assembler | `mcusd/usd/stage.py` | Writes the root layer that sublayers terrain and overlays and sets stage metadata. |
+
+Two further modules read an export after it is written; they are not part of the export pipeline above, and their dependencies (usd-web, Strata's Python binding, Pillow) are not package dependencies. See the README's [Headless previews with Strata](README.md#headless-previews-with-strata).
+
+| Component | Module | Responsibility |
+|---|---|---|
+| Headless preview | `mcusd/preview.py` | `mc-usd-preview`: renders a written stage headless with Strata (top surface, `--full` cubes, claims tint, outlines and legend, `--claim-columns`, sun sequences), loading the Strata release pinned in `mcusd/strata.lock.json`. |
+| Turntable thumbnail | `mcusd/turntable.py` | `mc-usd-thumbnail`: renders the preview's top-surface scene from a camera circling it once and writes `thumb.webp` and `poster.png`; claims are never drawn. |
 
 ## Data flow
 
